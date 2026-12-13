@@ -1,1 +1,30 @@
-placeholder
+name: Mix a Slime likes
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Read the likes and write them into the game
+        env:
+          ROBLOX_API_KEY: ${{ secrets.ROBLOX_API_KEY }}
+          UNIVERSE: "10781561406"
+          STORE: SlimeShop_v1
+          ENTRY: likes
+        run: |
+          set -e
+          UP=$(curl -sS --fail "https://games.roblox.com/v1/games/votes?universeIds=$UNIVERSE" \
+               | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['upVotes'])")
+          echo "likes = $UP"
+          CODE=$(curl -sS -o out.json -w "%{http_code}" -X PATCH \
+            "https://apis.roblox.com/cloud/v2/universes/$UNIVERSE/data-stores/$STORE/entries/$ENTRY?allowMissing=true" \
+            -H "x-api-key: $ROBLOX_API_KEY" \
+            -H "Content-Type: application/json" \
+            -d "{\"value\": $UP}")
+          echo "write status: $CODE"
+          if [ "$CODE" != "200" ]; then cat out.json; exit 1; fi
+          echo "written to the game"
