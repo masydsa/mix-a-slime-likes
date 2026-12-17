@@ -1,30 +1,80 @@
 name: Mix a Slime likes
 
+# One round runs for about five and a half hours: once a minute it reads the game's likes and, when the
+# number has changed, writes it into the game. When a round ends it starts the next one itself.
+# The schedule is only a safety net: if the chain ever stops, the next scheduled start picks it up again
+# (GitHub starts scheduled runs late and skips many of them, so the schedule alone is not enough).
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "*/15 * * * *"
   workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
 
 jobs:
   update:
     runs-on: ubuntu-latest
+    timeout-minutes: 350
     steps:
-      - name: Read the likes and write them into the game
+      - name: Keep the likes in the game up to date
         env:
           ROBLOX_API_KEY: ${{ secrets.ROBLOX_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
           UNIVERSE: "10781561406"
           STORE: SlimeShop_v1
           ENTRY: likes
         run: |
-          set -e
-          UP=$(curl -sS --fail "https://games.roblox.com/v1/games/votes?universeIds=$UNIVERSE" \
-               | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['upVotes'])")
-          echo "likes = $UP"
-          CODE=$(curl -sS -o out.json -w "%{http_code}" -X PATCH \
-            "https://apis.roblox.com/cloud/v2/universes/$UNIVERSE/data-stores/$STORE/entries/$ENTRY?allowMissing=true" \
-            -H "x-api-key: $ROBLOX_API_KEY" \
-            -H "Content-Type: application/json" \
-            -d "{\"value\": $UP}")
-          echo "write status: $CODE"
-          if [ "$CODE" != "200" ]; then cat out.json; exit 1; fi
-          echo "written to the game"
+          # Only one round at a time. A round that has just handed over is still finishing for a few
+          # seconds, so look twice before deciding that another one is really at work.
+          others() {
+            gh run list --repo "$GITHUB_REPOSITORY" --workflow likes.yml --status in_progress --json databaseId \
+              --jq "[.[] | select(.databaseId != $GITHUB_RUN_ID)] | length" 2>/dev/null || echo 0
+          }
+          if [ "$(others)" != "0" ]; then
+            sleep 45
+            if [ "$(others)" != "0" ]; then
+              echo "another round is already running - nothing to do"
+              exit 0
+            fi
+          fi
+
+          END=$(( $(date +%s) + 5 * 3600 + 30 * 60 ))
+          LAST=""
+          FAILS=0
+          while [ "$(date +%s)" -lt "$END" ]; do
+            UP=$(curl -sS --fail --max-time 20 "https://games.roblox.com/v1/games/votes?universeIds=$UNIVERSE" \
+                 | python3 -c "import sys,json; print(int(json.load(sys.stdin)['data'][0]['upVotes']))" 2>/dev/null || true)
+            if [ -z "$UP" ]; then
+              FAILS=$(( FAILS + 1 ))
+              echo "$(date -u +%H:%M:%S) could not read the likes ($FAILS in a row)"
+            elif [ "$UP" != "$LAST" ]; then
+              CODE=$(curl -sS --max-time 20 -o out.json -w "%{http_code}" -X PATCH \
+                "https://apis.roblox.com/cloud/v2/universes/$UNIVERSE/data-stores/$STORE/entries/$ENTRY?allowMissing=true" \
+                -H "x-api-key: $ROBLOX_API_KEY" \
+                -H "Content-Type: application/json" \
+                -d "{\"value\": $UP}" || echo 000)
+              if [ "$CODE" = "200" ]; then
+                echo "$(date -u +%H:%M:%S) likes = $UP, written to the game"
+                LAST="$UP"
+                FAILS=0
+              else
+                FAILS=$(( FAILS + 1 ))
+                echo "$(date -u +%H:%M:%S) likes = $UP, but the game would not take it: status $CODE ($FAILS in a row)"
+                cat out.json 2>/dev/null || true
+                echo
+              fi
+            else
+              FAILS=0
+            fi
+            # twenty failures one after another: something is really wrong (the key, most likely) - stop and say so
+            if [ "$FAILS" -ge 20 ]; then
+              echo "giving up after 20 failures in a row"
+              exit 1
+            fi
+            sleep 60
+          done
+
+          echo "this round is over - starting the next one"
+          gh workflow run likes.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
